@@ -1,0 +1,113 @@
+# ===========================================================================
+# Local infrastructure for the S3-compatible storage subsystem.
+#
+#   db            PostgreSQL (metadata)
+#   minio         S3-compatible object storage (the "S3" in this project)
+#   createbuckets one-shot job: creates buckets + sets public download policy
+#   web           the Django app (production-style path; optional for dev)
+#
+# Quick start (recommended dev loop — app on host, infra in Docker):
+#   docker compose up -d db minio createbuckets
+#   # then run Django from the host venv (see README)
+#
+# Full stack in Docker:
+#   docker compose --profile app up -d --build
+# ===========================================================================
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-s3storage}
+      POSTGRES_USER: ${POSTGRES_USER:-s3user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-s3password}
+    ports:
+      # Host port is overridable (some machines already run Postgres on 5432).
+      - "${DB_HOST_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-s3user} -d ${POSTGRES_DB:-s3storage}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+    ports:
+      - "9000:9000"   # S3 API
+      - "9001:9001"   # web console (http://localhost:9001)
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  # Creates the three buckets and makes the public + static buckets
+  # anonymously readable (download-only). Runs once and exits.
+  createbuckets:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      BUCKET_PRIVATE: ${AWS_STORAGE_BUCKET_NAME_PRIVATE:-media-private}
+      BUCKET_PUBLIC: ${AWS_STORAGE_BUCKET_NAME_PUBLIC:-media-public}
+      BUCKET_STATIC: ${AWS_STORAGE_BUCKET_NAME_STATIC:-static}
+    entrypoint: >
+      /bin/sh -c "
+      mc alias set local http://minio:9000 $$MINIO_ROOT_USER $$MINIO_ROOT_PASSWORD;
+      mc mb --ignore-existing local/$$BUCKET_PRIVATE;
+      mc mb --ignore-existing local/$$BUCKET_PUBLIC;
+      mc mb --ignore-existing local/$$BUCKET_STATIC;
+      mc anonymous set download local/$$BUCKET_PUBLIC;
+      mc anonymous set download local/$$BUCKET_STATIC;
+      echo 'Buckets ready:'; mc ls local;
+      "
+
+  web:
+    build: .
+    profiles: ["app"]   # only started with: docker compose --profile app up
+    depends_on:
+      db:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      createbuckets:
+        condition: service_completed_successfully
+    environment:
+      DJANGO_SETTINGS_MODULE: s3.settings.development
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-dev-insecure-change-me}
+      DJANGO_DEBUG: "true"
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1,0.0.0.0,web
+      DATABASE_URL: postgres://${POSTGRES_USER:-s3user}:${POSTGRES_PASSWORD:-s3password}@db:5432/${POSTGRES_DB:-s3storage}
+      AWS_ACCESS_KEY_ID: ${MINIO_ROOT_USER:-minioadmin}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_ROOT_PASSWORD:-minioadmin}
+      # App talks to MinIO over the internal network...
+      AWS_S3_ENDPOINT_URL: http://minio:9000
+      # ...but signed/public URLs must be browser-reachable:
+      AWS_S3_PUBLIC_ENDPOINT_URL: http://localhost:9000
+      AWS_S3_REGION_NAME: us-east-1
+      AWS_S3_ADDRESSING_STYLE: path
+      AWS_STORAGE_BUCKET_NAME_PRIVATE: ${AWS_STORAGE_BUCKET_NAME_PRIVATE:-media-private}
+      AWS_STORAGE_BUCKET_NAME_PUBLIC: ${AWS_STORAGE_BUCKET_NAME_PUBLIC:-media-public}
+      AWS_STORAGE_BUCKET_NAME_STATIC: ${AWS_STORAGE_BUCKET_NAME_STATIC:-static}
+    command: >
+      /bin/sh -c "
+      python manage.py migrate --noinput &&
+      python manage.py runserver 0.0.0.0:8000
+      "
+    ports:
+      - "8000:8000"
+
+volumes:
+  pgdata:
+  miniodata:

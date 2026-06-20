@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Django
+*.log
+db.sqlite3
+staticfiles/
+media/
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+
+# Docker volumes (if bind-mounted locally)
+.data/
+
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
